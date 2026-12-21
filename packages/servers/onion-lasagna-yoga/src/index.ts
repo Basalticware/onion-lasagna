@@ -19,8 +19,8 @@
 
 export { createOnionYoga } from './create-yoga';
 export { mapErrorToResponse, mapToGraphQLError, onionMaskError } from './error-handler';
-export { buildSchemaFromFields } from './build-schema';
-export type { BuiltSchema } from './build-schema';
+export { buildSchemaFromFields, compileOnionSchema } from './build-schema';
+export type { BuiltSchema, CompiledOnionSchema } from './build-schema';
 export type {
   CreateOnionYogaOptions,
   UnifiedGraphQLField,

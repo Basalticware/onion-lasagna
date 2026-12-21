@@ -13,6 +13,7 @@ import type {
   GraphQLSchemaDefinition,
 } from '@cosmneo/onion-lasagna/graphql/field';
 import type { MappedGraphQLError } from '@cosmneo/onion-lasagna/graphql/shared';
+import type { CompiledOnionSchema } from './build-schema';
 
 // Re-export for convenience
 export type {
@@ -47,6 +48,27 @@ export interface CreateOnionYogaOptions {
    * ```
    */
   readonly schema?: GraphQLSchemaConfig | GraphQLSchemaDefinition;
+
+  /**
+   * The schema, compiled ahead of time with `compileOnionSchema`.
+   *
+   * Use it instead of `schema` to cut start-up time on a large schema: the
+   * SDL is taken as compiled (and already validated) instead of being
+   * generated from the schema definition on every start. The served schema is
+   * the same. Pass either `schema` or `compiledSchema`, not both.
+   *
+   * Compile it in the same build as the server, so it cannot fall behind the
+   * schema definition.
+   *
+   * @example
+   * ```typescript
+   * // build step
+   * const compiledSchema = compileOnionSchema(schema);
+   * // server
+   * createOnionYoga({ fields: graphqlRoutes(schema).build(), compiledSchema });
+   * ```
+   */
+  readonly compiledSchema?: CompiledOnionSchema;
 
   /**
    * Factory to create GraphQL context from the raw HTTP request.
