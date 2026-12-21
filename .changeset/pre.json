@@ -37,6 +37,7 @@
     "path-params-refuse-dot-segments",
     "schedule-transport-tier",
     "sdl-empty-tuple-union",
-    "v1-audit-remediation"
+    "v1-audit-remediation",
+    "yoga-compiled-schema"
   ]
 }
