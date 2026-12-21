@@ -22,7 +22,7 @@ import {
   generateGraphQLSDLWithMeta,
   type GraphQLUnionMetadata,
 } from '@cosmneo/onion-lasagna/graphql/sdl';
-import { GraphQLScalarType, GraphQLError } from 'graphql';
+import { GraphQLScalarType, GraphQLError, assertValidSchema, buildSchema } from 'graphql';
 import { mapErrorToGraphQLError } from '@cosmneo/onion-lasagna/graphql/shared';
 
 /**
@@ -97,6 +97,77 @@ export function buildSchemaFromFields(
     return buildTypedSchema(fields, schema, onResolverError);
   }
   return buildJsonSchema(fields, onResolverError);
+}
+
+// ============================================================================
+// Compiled Schema (generate the SDL once, at build time)
+// ============================================================================
+
+/** The format `compileOnionSchema` writes and `createOnionYoga` reads. */
+const COMPILED_SCHEMA_FORMAT_VERSION = 1;
+
+/**
+ * A schema definition compiled to what the server needs at start-up: the final
+ * SDL and the union metadata its `__resolveType` resolvers are built from.
+ *
+ * Plain JSON, so a build step can write it to a file and the server can load
+ * it instead of generating the SDL from the schema definition on every start.
+ */
+export interface CompiledOnionSchema {
+  readonly formatVersion: 1;
+  readonly typeDefs: string;
+  readonly unions: Readonly<Record<string, GraphQLUnionMetadata>>;
+}
+
+/**
+ * Compiles a schema definition to a `CompiledOnionSchema`.
+ *
+ * It produces the same SDL `createOnionYoga({ schema })` generates at
+ * start-up, and validates it here (the SDL document and the type system), so
+ * a server given the result can skip both the generation and the SDL
+ * validation. Throws when the generated schema is invalid.
+ *
+ * @example Build step
+ * ```typescript
+ * import { writeFileSync } from 'node:fs';
+ * import { compileOnionSchema } from '@cosmneo/onion-lasagna-yoga';
+ *
+ * writeFileSync('dist/schema.compiled.json', JSON.stringify(compileOnionSchema(schema)));
+ * ```
+ *
+ * @example Server
+ * ```typescript
+ * createOnionYoga({ fields, compiledSchema });
+ * ```
+ */
+export function compileOnionSchema(
+  schema: GraphQLSchemaConfig | GraphQLSchemaDefinition,
+): CompiledOnionSchema {
+  const { typeDefs, unions } = compileTypedSchema(schema);
+  assertValidSchema(buildSchema(typeDefs));
+  return { formatVersion: COMPILED_SCHEMA_FORMAT_VERSION, typeDefs, unions };
+}
+
+/**
+ * Builds the type definitions and resolver map from a compiled schema: the
+ * SDL is taken as compiled, and only the resolvers are built.
+ */
+export function buildSchemaFromCompiled(
+  fields: readonly UnifiedGraphQLField[],
+  compiled: CompiledOnionSchema,
+  onResolverError?: (error: unknown, fieldKey: string) => void,
+): BuiltSchema {
+  if (compiled.formatVersion !== COMPILED_SCHEMA_FORMAT_VERSION) {
+    throw new Error(
+      `Unsupported compiled schema format ${String(compiled.formatVersion)} ` +
+        `(expected ${COMPILED_SCHEMA_FORMAT_VERSION}): compile it again with this version of ` +
+        '@cosmneo/onion-lasagna-yoga',
+    );
+  }
+  return {
+    typeDefs: compiled.typeDefs,
+    resolvers: buildTypedResolvers(fields, compiled.unions, onResolverError),
+  };
 }
 
 // ============================================================================
@@ -258,8 +329,57 @@ function buildTypedSchema(
   schema: GraphQLSchemaConfig | GraphQLSchemaDefinition,
   onResolverError?: (error: unknown, fieldKey: string) => void,
 ): BuiltSchema {
+  const { typeDefs, unions } = compileTypedSchema(schema);
+  return { typeDefs, resolvers: buildTypedResolvers(fields, unions, onResolverError) };
+}
+
+/**
+ * Generates the final SDL of a schema definition and its union metadata.
+ * Depends on the schema definition only, never on the fields' handlers.
+ */
+function compileTypedSchema(schema: GraphQLSchemaConfig | GraphQLSchemaDefinition): {
+  readonly typeDefs: string;
+  readonly unions: Readonly<Record<string, GraphQLUnionMetadata>>;
+} {
   const config = isSchemaDefinition(schema) ? schema.fields : schema;
 
+  // Delegate SDL generation to the core generator.
+  // `preamble: 'scalar JSON'` is required: core may produce fields typed as `JSON`
+  // (for unrepresentable shapes) but never declares the scalar itself.
+  // Using generateGraphQLSDLWithMeta so we also get union metadata for __resolveType.
+  const sdlResult = generateGraphQLSDLWithMeta(config, {
+    preamble: 'scalar JSON',
+    includeDescriptions: true,
+    includeDeprecations: true,
+  });
+
+  // Relax `!` on nested output type fields (CRITICAL #6).
+  // Core marks required nested props non-null based on JSON-schema `required`,
+  // but that means "present in input validation", not "resolver always returns it".
+  let typeDefs = relaxOutputNonNull(sdlResult.sdl);
+
+  // Edge case: generateGraphQLSDL emits no `type Query` when zero query fields,
+  // but GraphQL requires a root Query type.
+  if (!typeDefs.includes('type Query')) {
+    typeDefs = typeDefs.trimEnd() + '\ntype Query {\n  _health: Boolean\n}\n';
+  }
+
+  // Plain data only, so the result survives a JSON round trip unchanged.
+  const unions: Record<string, GraphQLUnionMetadata> = {};
+  for (const [name, meta] of Object.entries(sdlResult.unions)) {
+    unions[name] = { members: [...meta.members], discriminatorField: meta.discriminatorField };
+  }
+
+  return { typeDefs, unions };
+}
+
+/** The resolver map of a typed schema: its fields' handlers and its unions. */
+function buildTypedResolvers(
+  fields: readonly UnifiedGraphQLField[],
+  unions: Readonly<Record<string, GraphQLUnionMetadata>>,
+  onResolverError?: (error: unknown, fieldKey: string) => void,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Record<string, any> {
   // Partition fields by operation for resolver-map building
   const queries: UnifiedGraphQLField[] = [];
   const mutations: UnifiedGraphQLField[] = [];
@@ -271,45 +391,19 @@ function buildTypedSchema(
     else if (field.operation === 'subscription') subscriptions.push(field);
   }
 
-  // Delegate SDL generation to the core generator.
-  // `preamble: 'scalar JSON'` is required: core may produce fields typed as `JSON`
-  // (for unrepresentable shapes) but never declares the scalar itself.
-  // Using generateGraphQLSDLWithMeta so we also get union metadata for __resolveType.
-  const sdlResult = generateGraphQLSDLWithMeta(config, {
-    preamble: 'scalar JSON',
-    includeDescriptions: true,
-    includeDeprecations: true,
-  });
-  let typeDefs = sdlResult.sdl;
-  const unionsMeta = sdlResult.unions;
-
-  // Relax `!` on nested output type fields (CRITICAL #6).
-  // Core marks required nested props non-null based on JSON-schema `required`,
-  // but that means "present in input validation", not "resolver always returns it".
-  typeDefs = relaxOutputNonNull(typeDefs);
-
-  // Edge case: generateGraphQLSDL emits no `type Query` when zero query fields,
-  // but GraphQL requires a root Query type.
-  if (!typeDefs.includes('type Query')) {
-    typeDefs = typeDefs.trimEnd() + '\ntype Query {\n  _health: Boolean\n}\n';
-  }
-
   // In typed mode, resolver keys must match SDL field names, which core generates
   // via generateFieldId(key). We pass that mapper so HIGH #21 is fixed.
   const fieldIdFor = (f: UnifiedGraphQLField) => generateFieldId(f.key);
 
-  return {
-    typeDefs,
-    resolvers: buildResolverMap(
-      fields,
-      queries,
-      mutations,
-      subscriptions,
-      onResolverError,
-      fieldIdFor,
-      unionsMeta,
-    ),
-  };
+  return buildResolverMap(
+    fields,
+    queries,
+    mutations,
+    subscriptions,
+    onResolverError,
+    fieldIdFor,
+    unions,
+  );
 }
 
 // ============================================================================

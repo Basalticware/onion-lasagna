@@ -5,7 +5,15 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { createOnionYoga } from '../create-yoga';
-import { buildSchemaFromFields, relaxOutputNonNull } from '../build-schema';
+import {
+  buildSchemaFromCompiled,
+  buildSchemaFromFields,
+  compileOnionSchema,
+  relaxOutputNonNull,
+} from '../build-schema';
+import type { CompiledOnionSchema } from '../build-schema';
+import { getIntrospectionQuery } from 'graphql';
+import { createSchema, createYoga } from 'graphql-yoga';
 import { mapErrorToResponse, mapToGraphQLError } from '../error-handler';
 import type { UnifiedGraphQLField } from '@cosmneo/onion-lasagna/graphql/server';
 import {
@@ -947,5 +955,227 @@ describe('P01-3: non-resolver phase error masking', () => {
     // NotFoundError is a known onion error — maps to NOT_FOUND, message preserved
     expect(result.errors![0]!.message).toBe('Resource does not exist');
     expect((result.errors![0]!.extensions as Record<string, unknown>)?.['code']).toBe('NOT_FOUND');
+  });
+});
+
+// ============================================================================
+// Compiled schema: the SDL generated once, at build time
+// ============================================================================
+
+/** A schema with a union, an input, a nested output, a description and a mutation. */
+function catalogueSchema() {
+  return defineGraphQLSchema({
+    statusGet: defineQuery({
+      description: 'The status of one thing.',
+      input: zodSchema(z.object({ id: z.string(), verbose: z.boolean().optional() })),
+      output: zodSchema(
+        z.discriminatedUnion('kind', [
+          z.object({ kind: z.literal('a'), a: z.string() }),
+          z.object({ kind: z.literal('b'), b: z.number() }),
+        ]),
+      ),
+    }),
+    todosList: defineQuery({
+      output: zodSchema(
+        z.array(z.object({ id: z.string(), owner: z.object({ name: z.string() }) })),
+      ),
+    }),
+    todosCreate: defineMutation({
+      input: zodSchema(z.object({ title: z.string() })),
+      output: zodSchema(z.object({ id: z.string(), title: z.string() })),
+    }),
+  });
+}
+
+function catalogueFields(label = 'one'): UnifiedGraphQLField[] {
+  return [
+    createField({
+      key: 'statusGet',
+      metadata: { fieldId: 'statusGet' },
+      handler: async () => ({ kind: 'b', b: 42 }),
+    }),
+    createField({
+      key: 'todosList',
+      metadata: { fieldId: 'todosList' },
+      handler: async () => [{ id: label, owner: { name: label } }],
+    }),
+    createField({
+      key: 'todosCreate',
+      operation: 'mutation',
+      metadata: { fieldId: 'todosCreate' },
+      handler: async (input) => ({ id: label, title: (input as { title: string }).title }),
+    }),
+  ];
+}
+
+/** What a build step stores and a server loads: the compiled schema through JSON. */
+function throughJson(compiled: CompiledOnionSchema): CompiledOnionSchema {
+  return JSON.parse(JSON.stringify(compiled)) as CompiledOnionSchema;
+}
+
+describe('compileOnionSchema', () => {
+  it('compiles to the SDL the server generates at start-up, and survives JSON unchanged', () => {
+    const schema = catalogueSchema();
+    const compiled = compileOnionSchema(schema);
+
+    expect(compiled.formatVersion).toBe(1);
+    expect(compiled.typeDefs).toBe(buildSchemaFromFields([], schema).typeDefs);
+    expect(compiled.unions).toEqual({
+      StatusGetOutput: {
+        members: ['StatusGetOutput_A', 'StatusGetOutput_B'],
+        discriminatorField: 'kind',
+      },
+    });
+    expect(throughJson(compiled)).toEqual(compiled);
+  });
+
+  it('gives a schema with no query its root Query type, like the server does', () => {
+    const schema = defineGraphQLSchema({
+      todosCreate: defineMutation({
+        input: zodSchema(z.object({ title: z.string() })),
+        output: zodSchema(z.object({ id: z.string() })),
+      }),
+    });
+
+    expect(compileOnionSchema(schema).typeDefs).toContain('type Query {\n  _health: Boolean\n}');
+  });
+});
+
+describe('createOnionYoga — compiledSchema', () => {
+  it('serves the same schema as `schema`: its introspection is identical', async () => {
+    const schema = catalogueSchema();
+    const dynamic = createOnionYoga({ fields: catalogueFields(), schema });
+    const compiled = createOnionYoga({
+      fields: catalogueFields(),
+      compiledSchema: throughJson(compileOnionSchema(schema)),
+    });
+
+    const [fromDynamic, fromCompiled] = await Promise.all([
+      executeQuery(dynamic, getIntrospectionQuery()),
+      executeQuery(compiled, getIntrospectionQuery()),
+    ]);
+
+    expect(fromDynamic.errors).toBeUndefined();
+    expect(fromCompiled).toEqual(fromDynamic);
+  });
+
+  it('answers a query, a union and a mutation like `schema` does', async () => {
+    const schema = catalogueSchema();
+    const operations = [
+      '{ statusGet(input: { id: "1" }) { ... on StatusGetOutput_A { a } ... on StatusGetOutput_B { b } } }',
+      '{ todosList { id owner { name } } }',
+      'mutation { todosCreate(input: { title: "x" }) { id title } }',
+      // A required input left out is still refused by GraphQL's own validation.
+      '{ statusGet { ... on StatusGetOutput_A { a } } }',
+      'mutation { todosCreate(input: {}) { id } }',
+    ];
+    const dynamic = createOnionYoga({ fields: catalogueFields(), schema });
+    const compiled = createOnionYoga({
+      fields: catalogueFields(),
+      compiledSchema: throughJson(compileOnionSchema(schema)),
+    });
+
+    for (const operation of operations) {
+      const expected = await executeQuery(dynamic, operation);
+      expect(await executeQuery(compiled, operation)).toEqual(expected);
+    }
+    expect(await executeQuery(compiled, operations[0]!)).toEqual({
+      data: { statusGet: { b: 42 } },
+    });
+    expect((await executeQuery(compiled, operations[4]!)).errors).toBeDefined();
+  });
+
+  it('keeps each server its own handlers when two are built from one compiled schema', async () => {
+    const compiledSchema = compileOnionSchema(catalogueSchema());
+    const one = createOnionYoga({ fields: catalogueFields('one'), compiledSchema });
+    const two = createOnionYoga({ fields: catalogueFields('two'), compiledSchema });
+
+    expect(await executeQuery(one, '{ todosList { id } }')).toEqual({
+      data: { todosList: [{ id: 'one' }] },
+    });
+    expect(await executeQuery(two, '{ todosList { id } }')).toEqual({
+      data: { todosList: [{ id: 'two' }] },
+    });
+  });
+
+  it('refuses to start on a compiled schema that lacks a field with a handler (a stale one)', () => {
+    const stale = compileOnionSchema(
+      defineGraphQLSchema({
+        todosList: defineQuery({ output: zodSchema(z.array(z.object({ id: z.string() }))) }),
+      }),
+    );
+
+    expect(() => createOnionYoga({ fields: catalogueFields(), compiledSchema: stale })).toThrow(
+      /statusGet/,
+    );
+  });
+
+  it('refuses `schema` and `compiledSchema` together', () => {
+    const schema = catalogueSchema();
+
+    expect(() =>
+      createOnionYoga({
+        fields: catalogueFields(),
+        schema,
+        compiledSchema: compileOnionSchema(schema),
+      }),
+    ).toThrow(/either `schema` or `compiledSchema`/);
+  });
+
+  it('refuses a compiled schema of a format it does not know', () => {
+    const compiled = { ...compileOnionSchema(catalogueSchema()), formatVersion: 2 };
+
+    expect(() =>
+      buildSchemaFromCompiled(catalogueFields(), compiled as unknown as CompiledOnionSchema),
+    ).toThrow(/Unsupported compiled schema format 2/);
+  });
+});
+
+describe('createOnionYoga — resolvers attached in place', () => {
+  // `createOnionYoga` attaches the resolvers to the schema it has just built
+  // (`updateResolversInPlace`) instead of copying every type into a second
+  // schema. These pin that the two constructions give the same schema.
+  it('serves the same schema as the copying construction, typed and JSON mode', async () => {
+    const cases = [
+      { schema: catalogueSchema(), query: '{ todosList { id owner { name } } }' },
+      { schema: undefined, query: '{ todosList }' },
+    ];
+    for (const { schema, query } of cases) {
+      const copied = createYoga({
+        schema: createSchema(buildSchemaFromFields(catalogueFields(), schema)),
+      }) as unknown as ReturnType<typeof createOnionYoga>;
+      const inPlace = createOnionYoga({ fields: catalogueFields(), ...(schema ? { schema } : {}) });
+
+      const expected = await executeQuery(copied, getIntrospectionQuery());
+      expect(expected.errors).toBeUndefined();
+      expect(await executeQuery(inPlace, getIntrospectionQuery())).toEqual(expected);
+
+      const answered = await executeQuery(copied, query);
+      expect(answered.errors).toBeUndefined();
+      expect(await executeQuery(inPlace, query)).toEqual(answered);
+    }
+  });
+
+  it('keeps each server its own handlers when two are built from one schema definition', async () => {
+    const schema = catalogueSchema();
+    const one = createOnionYoga({ fields: catalogueFields('one'), schema });
+    const two = createOnionYoga({ fields: catalogueFields('two'), schema });
+
+    expect(await executeQuery(one, '{ todosList { id } }')).toEqual({
+      data: { todosList: [{ id: 'one' }] },
+    });
+    expect(await executeQuery(two, '{ todosList { id } }')).toEqual({
+      data: { todosList: [{ id: 'two' }] },
+    });
+  });
+
+  it('serves the JSON scalar unchanged: an arbitrary value goes in and comes out', async () => {
+    const yoga = createOnionYoga({
+      fields: [createField({ handler: async (input) => ({ echoed: input }) })],
+    });
+
+    expect(await executeQuery(yoga, '{ test(input: { a: [1, "two", null] }) }')).toEqual({
+      data: { test: { echoed: { a: [1, 'two', null] } } },
+    });
   });
 });

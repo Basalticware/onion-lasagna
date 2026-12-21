@@ -9,7 +9,7 @@
 
 import { createYoga, createSchema } from 'graphql-yoga';
 import type { YogaServerInstance } from 'graphql-yoga';
-import { buildSchemaFromFields } from './build-schema';
+import { buildSchemaFromCompiled, buildSchemaFromFields } from './build-schema';
 import { mapContextErrorToGraphQLError, onionMaskError } from './error-handler';
 import type { CreateOnionYogaOptions } from './types';
 
@@ -61,13 +61,28 @@ import type { CreateOnionYogaOptions } from './types';
 export function createOnionYoga(
   options: CreateOnionYogaOptions,
 ): YogaServerInstance<Record<string, unknown>, Record<string, unknown>> {
-  const { typeDefs, resolvers } = buildSchemaFromFields(
-    options.fields,
-    options.schema,
-    options.onResolverError,
-  );
+  const compiled = options.compiledSchema;
+  if (compiled && options.schema) {
+    throw new Error('createOnionYoga: pass either `schema` or `compiledSchema`, not both');
+  }
 
-  const schema = createSchema({ typeDefs, resolvers });
+  const { typeDefs, resolvers } = compiled
+    ? buildSchemaFromCompiled(options.fields, compiled, options.onResolverError)
+    : buildSchemaFromFields(options.fields, options.schema, options.onResolverError);
+
+  const schema = createSchema({
+    typeDefs,
+    resolvers,
+    // The schema is built from `typeDefs` right here and belongs to this
+    // instance alone, so the resolvers are attached to it directly. The
+    // default builds it, then copies every type into a second schema only to
+    // attach them, which is most of the start-up cost on a large schema.
+    updateResolversInPlace: true,
+    // `compileOnionSchema` validated the SDL when it compiled it, so it is not
+    // validated again on every start, nor are source locations kept. The type
+    // system is still validated by graphql-js before the first operation runs.
+    ...(compiled ? { assumeValidSDL: true, noLocation: true } : {}),
+  });
 
   // Build yoga options
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
