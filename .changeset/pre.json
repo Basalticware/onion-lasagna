@@ -38,6 +38,7 @@
     "schedule-transport-tier",
     "sdl-empty-tuple-union",
     "v1-audit-remediation",
+    "yoga-compiled-schema-checks",
     "yoga-compiled-schema"
   ]
 }
