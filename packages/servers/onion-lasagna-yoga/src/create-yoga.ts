@@ -9,7 +9,11 @@
 
 import { createYoga, createSchema } from 'graphql-yoga';
 import type { YogaServerInstance } from 'graphql-yoga';
-import { buildSchemaFromCompiled, buildSchemaFromFields } from './build-schema';
+import {
+  assertServesCompiledSchema,
+  buildSchemaFromCompiled,
+  buildSchemaFromFields,
+} from './build-schema';
 import { mapContextErrorToGraphQLError, onionMaskError } from './error-handler';
 import type { CreateOnionYogaOptions } from './types';
 
@@ -83,6 +87,9 @@ export function createOnionYoga(
     // system is still validated by graphql-js before the first operation runs.
     ...(compiled ? { assumeValidSDL: true, noLocation: true } : {}),
   });
+  // The compiled schema is a file built apart from the fields: refuse to start
+  // on one they no longer match.
+  if (compiled) assertServesCompiledSchema(schema);
 
   // Build yoga options
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -22,7 +22,13 @@ import {
   generateGraphQLSDLWithMeta,
   type GraphQLUnionMetadata,
 } from '@cosmneo/onion-lasagna/graphql/sdl';
-import { GraphQLScalarType, GraphQLError, assertValidSchema, buildSchema } from 'graphql';
+import {
+  GraphQLError,
+  GraphQLScalarType,
+  assertValidSchema,
+  buildSchema,
+  type GraphQLSchema,
+} from 'graphql';
 import { mapErrorToGraphQLError } from '@cosmneo/onion-lasagna/graphql/shared';
 
 /**
@@ -164,10 +170,75 @@ export function buildSchemaFromCompiled(
         '@cosmneo/onion-lasagna-yoga',
     );
   }
+  assertCompiledShape(compiled);
   return {
     typeDefs: compiled.typeDefs,
     resolvers: buildTypedResolvers(fields, compiled.unions, onResolverError),
   };
+}
+
+/**
+ * Checks what a compiled schema read from a file holds before resolvers are
+ * built from it: the SDL is a string and every union has its members and
+ * discriminator. Throws when it does not.
+ */
+function assertCompiledShape(compiled: CompiledOnionSchema): void {
+  const fail = (what: string): never => {
+    throw new Error(
+      `Invalid compiled schema: ${what}. Compile it again with \`compileOnionSchema\``,
+    );
+  };
+  if (typeof compiled.typeDefs !== 'string') fail('`typeDefs` is not a string');
+  const unions: unknown = compiled.unions;
+  if (typeof unions !== 'object' || unions === null || Array.isArray(unions)) {
+    fail('`unions` is not an object');
+  }
+  for (const [name, meta] of Object.entries(unions as Record<string, unknown>)) {
+    const { members, discriminatorField } = (meta ?? {}) as Record<string, unknown>;
+    const membersValid =
+      Array.isArray(members) && members.every((member) => typeof member === 'string');
+    if (!membersValid || (discriminatorField !== null && typeof discriminatorField !== 'string')) {
+      fail(`the metadata of union \`${name}\` is malformed`);
+    }
+  }
+}
+
+/**
+ * Checks that a server built from a compiled schema serves all of it: every
+ * root field has a handler and every union resolves its type. A compiled
+ * schema older than the fields would otherwise serve `null` for a field whose
+ * handler is gone, and fail the first query of a union it has no metadata
+ * for. One pass over the root fields and the types; nothing is rebuilt.
+ */
+export function assertServesCompiledSchema(schema: GraphQLSchema): void {
+  const missing: string[] = [];
+  for (const root of [schema.getQueryType(), schema.getMutationType()]) {
+    for (const field of Object.values(root?.getFields() ?? {})) {
+      if (!field.resolve) missing.push(`${root!.name}.${field.name}`);
+    }
+  }
+  const subscription = schema.getSubscriptionType();
+  for (const field of Object.values(subscription?.getFields() ?? {})) {
+    if (!field.subscribe) missing.push(`${subscription!.name}.${field.name}`);
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `The compiled schema has fields no handler serves: ${missing.join(', ')}. ` +
+        'Compile it again from the current schema definition',
+    );
+  }
+
+  // A union is told apart by `getTypes` rather than `instanceof`: the schema
+  // may come from another copy of graphql-js than the one this module loads.
+  const unresolved = Object.values(schema.getTypeMap())
+    .filter((type) => 'getTypes' in type && !('resolveType' in type && type.resolveType))
+    .map((type) => type.name);
+  if (unresolved.length > 0) {
+    throw new Error(
+      `The compiled schema has no metadata for its unions ${unresolved.join(', ')}. ` +
+        'Compile it again from the current schema definition',
+    );
+  }
 }
 
 // ============================================================================

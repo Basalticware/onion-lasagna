@@ -1110,6 +1110,44 @@ describe('createOnionYoga — compiledSchema', () => {
     );
   });
 
+  it('refuses to start on a compiled schema with a field no handler serves (a stale one)', () => {
+    const compiledSchema = compileOnionSchema(catalogueSchema());
+    const fields = catalogueFields().filter((field) => field.key !== 'todosCreate');
+
+    expect(() => createOnionYoga({ fields, compiledSchema })).toThrow(/Mutation\.todosCreate/);
+  });
+
+  it('refuses to start on a compiled schema without its unions', () => {
+    const { unions: _unions, ...withoutUnions } = compileOnionSchema(catalogueSchema());
+
+    expect(() =>
+      createOnionYoga({
+        fields: catalogueFields(),
+        compiledSchema: withoutUnions as unknown as CompiledOnionSchema,
+      }),
+    ).toThrow(/unions/);
+  });
+
+  it('refuses to start on a compiled schema whose union metadata is malformed', () => {
+    const compiled = compileOnionSchema(catalogueSchema());
+    const malformed = {
+      ...compiled,
+      unions: { StatusGetOutput: { discriminatorField: 'kind' } },
+    } as unknown as CompiledOnionSchema;
+
+    expect(() => createOnionYoga({ fields: catalogueFields(), compiledSchema: malformed })).toThrow(
+      /StatusGetOutput/,
+    );
+  });
+
+  it('refuses to start on a compiled schema that lacks the metadata of one of its unions', () => {
+    const compiledSchema = { ...compileOnionSchema(catalogueSchema()), unions: {} };
+
+    expect(() => createOnionYoga({ fields: catalogueFields(), compiledSchema })).toThrow(
+      /StatusGetOutput/,
+    );
+  });
+
   it('refuses `schema` and `compiledSchema` together', () => {
     const schema = catalogueSchema();
 

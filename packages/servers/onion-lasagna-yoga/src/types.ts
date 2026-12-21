@@ -58,7 +58,9 @@ export interface CreateOnionYogaOptions {
    * the same. Pass either `schema` or `compiledSchema`, not both.
    *
    * Compile it in the same build as the server, so it cannot fall behind the
-   * schema definition.
+   * schema definition. The server refuses to start on one that no longer
+   * matches the fields: a field with no handler, a handler with no field, or
+   * a union with no metadata.
    *
    * @example
    * ```typescript
