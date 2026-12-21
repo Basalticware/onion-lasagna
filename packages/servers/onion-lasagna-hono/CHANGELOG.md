@@ -1,5 +1,11 @@
 # @cosmneo/onion-lasagna-hono
 
+## 1.0.0-beta.7
+
+### Patch Changes
+
+- @cosmneo/onion-lasagna@1.0.0-beta.7
+
 ## 1.0.0-beta.6
 
 ### Patch Changes

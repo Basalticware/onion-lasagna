@@ -1,5 +1,12 @@
 # @cosmneo/onion-lasagna-graphql-react-query
 
+## 1.0.0-beta.7
+
+### Patch Changes
+
+- @cosmneo/onion-lasagna@1.0.0-beta.7
+- @cosmneo/onion-lasagna-graphql-client@1.0.0-beta.7
+
 ## 1.0.0-beta.6
 
 ### Patch Changes
